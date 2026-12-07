@@ -1,6 +1,6 @@
 # GemmaTranslate
 
-Native macOS DeepL-style translation app powered by Google's local **Gemma 4** GGUF models on Apple Silicon Metal (`llama.cpp`).
+Native macOS translation app powered by Google's local **Gemma 4** GGUF models on Apple Silicon Metal (`llama.cpp`).
 
 ## Features
 - **Double `⌘C` (`Cmd+C` twice)** anywhere on macOS to translate highlighted text to English.
@@ -20,6 +20,3 @@ Requires Swift toolchain and `llama.cpp` installed via Homebrew (`brew install l
 ```
 
 This compiles the release binary, bundles `llama-server` + Metal plugins, signs `build/GemmaTranslate.app`, and creates `~/Desktop/GemmaTranslate.dmg`.
-
-## Public Distribution Note
-For distributing outside your own Mac without Gatekeeper warnings (and so macOS preserves Accessibility permissions across updates), sign `GemmaTranslate.app` and `GemmaTranslate.dmg` with an **Apple Developer ID Application** certificate and notarize via `xcrun notarytool`.
