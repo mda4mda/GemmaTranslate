@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import SwiftUI
+import UniformTypeIdentifiers
 
 @main
 @MainActor
@@ -10,12 +11,12 @@ final class GemmaTranslateApp: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private var statusMenuItem: NSMenuItem?
     private var statusObserver: AnyCancellable?
+    private var pendingOpenURLs: [URL] = []
 
     static func main() {
         let app = NSApplication.shared
         let delegate = GemmaTranslateApp()
         app.delegate = delegate
-        // Run as background/accessory app by default so closing the window keeps it running silently
         app.setActivationPolicy(.accessory)
         app.run()
     }
@@ -26,6 +27,10 @@ final class GemmaTranslateApp: NSObject, NSApplicationDelegate {
         appState = AppState()
         panelController = FloatingPanelController(appState: appState)
 
+        // Register system-wide macOS Services provider
+        NSApp.servicesProvider = self
+        NSUpdateDynamicServices()
+
         appState.onMenuBarVisibilityChanged = { [weak self] visible in
             self?.applyMenuBarVisibility(visible)
         }
@@ -35,18 +40,82 @@ final class GemmaTranslateApp: NSObject, NSApplicationDelegate {
             self?.statusMenuItem?.title = "Model: \(status.label)"
         }
 
-        // Launch silently in the background when started as a macOS Login Item
-        if !Self.wasLaunchedAsLoginItem() {
+        if !pendingOpenURLs.isEmpty {
+            let urls = pendingOpenURLs
+            pendingOpenURLs.removeAll()
+            handleOpenedURLs(urls)
+        } else if !Self.wasLaunchedAsLoginItem() {
             panelController.showTranslatorWindow()
         }
 
-        // Warm up Gemma 4 E4B in background so first Cmd+C Cmd+C is instant
         appState.warmUpModelIfAvailable()
     }
 
+    func application(_ application: NSApplication, open urls: [URL]) {
+        if appState == nil {
+            pendingOpenURLs.append(contentsOf: urls)
+            return
+        }
+        handleOpenedURLs(urls)
+    }
+
+    func application(_ sender: NSApplication, openFile filename: String) -> Bool {
+        let url = URL(fileURLWithPath: filename)
+        if appState == nil {
+            pendingOpenURLs.append(url)
+            return true
+        }
+        handleOpenedURLs([url])
+        return true
+    }
+
+    private func handleOpenedURLs(_ urls: [URL]) {
+        guard let first = urls.first(where: { DocumentTranslator.isSupported(url: $0) }) ?? urls.first else {
+            panelController.showTranslatorWindow()
+            return
+        }
+        appState.handleIncomingDocument(url: first, autoStart: true)
+    }
+
+    // MARK: - macOS System-Wide Services (Right-Click -> Services)
+
+    @objc func translateDocumentService(
+        _ pboard: NSPasteboard,
+        userData: String?,
+        error: AutoreleasingUnsafeMutablePointer<NSString?>
+    ) {
+        var foundURL: URL?
+        if let urls = pboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           let first = urls.first {
+            foundURL = first
+        } else if let paths = pboard.propertyList(forType: NSPasteboard.PasteboardType("NSFilenamesPboardType")) as? [String],
+                  let first = paths.first {
+            foundURL = URL(fileURLWithPath: first)
+        } else if let str = pboard.string(forType: .fileURL), let u = URL(string: str) {
+            foundURL = u
+        }
+
+        guard let docURL = foundURL else {
+            error.pointee = "No document file was provided to GemmaTranslate." as NSString
+            return
+        }
+        appState.handleIncomingDocument(url: docURL, autoStart: true)
+    }
+
+    @objc func translateSelectionService(
+        _ pboard: NSPasteboard,
+        userData: String?,
+        error: AutoreleasingUnsafeMutablePointer<NSString?>
+    ) {
+        guard let text = pboard.string(forType: .string),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            error.pointee = "No text selected." as NSString
+            return
+        }
+        appState.handleDoubleCopy(text: text)
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        // Re-opening GemmaTranslate from Spotlight or /Applications brings up the translator window
-        // even when both the Dock icon and Menu Bar icon are hidden.
         panelController.showTranslatorWindow()
         return true
     }
@@ -88,7 +157,7 @@ final class GemmaTranslateApp: NSObject, NSApplicationDelegate {
                 ?? NSImage(systemSymbolName: "globe", accessibilityDescription: "GemmaTranslate")
             image?.isTemplate = true
             button.image = image
-            button.toolTip = "GemmaTranslate (Press ⌘C twice anywhere to translate)"
+            button.toolTip = "GemmaTranslate (Press ⌘C twice anywhere or right-click a Word/PDF doc)"
         }
 
         let menu = NSMenu()
@@ -100,6 +169,10 @@ final class GemmaTranslateApp: NSObject, NSApplicationDelegate {
         let translateClipItem = NSMenuItem(title: "Translate Clipboard to English", action: #selector(translateClipboardAction), keyEquivalent: "")
         translateClipItem.target = self
         menu.addItem(translateClipItem)
+
+        let translateDocItem = NSMenuItem(title: "Translate Word / PDF Document…", action: #selector(chooseDocumentAction), keyEquivalent: "")
+        translateDocItem.target = self
+        menu.addItem(translateDocItem)
 
         menu.addItem(.separator())
 
@@ -131,7 +204,7 @@ final class GemmaTranslateApp: NSObject, NSApplicationDelegate {
         self.statusItem = item
     }
 
-    // MARK: - Application Main Menu (for native Cmd+C / Cmd+V / Cmd+A / Cmd+Z in TextEditor)
+    // MARK: - Application Main Menu
 
     private func setupMainMenu() {
         let mainMenu = NSMenu()
@@ -153,6 +226,14 @@ final class GemmaTranslateApp: NSObject, NSApplicationDelegate {
         appMenu.addItem(NSMenuItem(title: "Hide GemmaTranslate", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h"))
         let quitItem = NSMenuItem(title: "Quit GemmaTranslate", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appMenu.addItem(quitItem)
+
+        let fileMenuItem = NSMenuItem()
+        mainMenu.addItem(fileMenuItem)
+        let fileMenu = NSMenu(title: "File")
+        fileMenuItem.submenu = fileMenu
+        let openDocMenuItem = NSMenuItem(title: "Translate Word / PDF Document…", action: #selector(chooseDocumentAction), keyEquivalent: "o")
+        openDocMenuItem.target = self
+        fileMenu.addItem(openDocMenuItem)
 
         let editMenuItem = NSMenuItem()
         mainMenu.addItem(editMenuItem)
@@ -182,6 +263,24 @@ final class GemmaTranslateApp: NSObject, NSApplicationDelegate {
 
     @objc private func translateClipboardAction() {
         appState.translateClipboardNow()
+    }
+
+    @objc private func chooseDocumentAction() {
+        panelController.showTranslatorWindow()
+        let panel = NSOpenPanel()
+        panel.title = "Choose a Word Document or PDF to Translate"
+        panel.allowedContentTypes = [
+            .pdf,
+            UTType(filenameExtension: "docx") ?? .data,
+            UTType(filenameExtension: "doc") ?? .data,
+            .rtf,
+            .plainText
+        ]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        if panel.runModal() == .OK, let url = panel.url {
+            appState.handleIncomingDocument(url: url, autoStart: true)
+        }
     }
 
     @objc private func unloadModelAction() {

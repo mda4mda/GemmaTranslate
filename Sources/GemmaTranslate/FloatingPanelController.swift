@@ -50,6 +50,7 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
         }
         appState.onPinnedChanged = { [weak self] pinned in
             self?.panel?.level = pinned ? .floating : .normal
+            self?.settingsWindow?.level = pinned ? .floating : .normal
         }
         appState.onDockIconPolicyChanged = { [weak self] _ in
             self?.updateActivationPolicy()
@@ -98,7 +99,8 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
         win.titlebarAppearsTransparent = true
         win.isReleasedWhenClosed = false
         win.delegate = self
-        win.setContentSize(NSSize(width: 580, height: 660))
+        win.level = appState.isPinned ? .floating : .normal
+        win.setContentSize(NSSize(width: 580, height: 680))
         win.center()
         self.settingsWindow = win
 
@@ -152,6 +154,7 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
         p.minSize = NSSize(width: 800, height: 420)
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         p.isReleasedWhenClosed = false
+        p.hidesOnDeactivate = false
         p.delegate = self
         p.isOpaque = false
         p.backgroundColor = .clear

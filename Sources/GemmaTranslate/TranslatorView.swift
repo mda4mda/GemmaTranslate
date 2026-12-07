@@ -41,19 +41,24 @@ struct TranslatorView: View {
                     .padding(.horizontal, 16)
 
                 HStack(spacing: 12) {
-                    if appState.showHistory && appState.modelExists {
+                    if appState.showHistory && appState.modelExists && appState.documentJob == .idle {
                         historySidebar
                             .transition(.move(edge: .leading).combined(with: .opacity))
                     }
-                    if appState.modelExists {
-                        cardsCanvas
-                    } else {
+                    if !appState.modelExists {
                         missingModelSetupCard
+                    } else if appState.documentJob != .idle {
+                        documentTranslationCard
+                    } else {
+                        cardsCanvas
                     }
                 }
                 .padding(.horizontal, 16)
                 .padding(.bottom, 10)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .onDrop(of: [.fileURL], isTargeted: nil) { providers in
+                    handleFileDrop(providers)
+                }
 
                 footerBar
                     .padding(.horizontal, 18)
@@ -177,6 +182,15 @@ struct TranslatorView: View {
 
             // Icon Action Cluster
             HStack(spacing: 4) {
+                toolbarIconButton(
+                    id: "doc",
+                    systemName: "doc.text.magnifyingglass",
+                    isActive: appState.documentJob != .idle,
+                    help: "Translate a Word (.docx/.doc) or PDF document (⌘O)"
+                ) {
+                    chooseDocumentToTranslate()
+                }
+
                 toolbarIconButton(
                     id: "history",
                     systemName: "clock.arrow.circlepath",
@@ -678,6 +692,296 @@ struct TranslatorView: View {
             RoundedRectangle(cornerRadius: 15, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
         )
+    }
+
+    // MARK: - Document Translation Card (Word & PDF)
+
+    private var documentTranslationCard: some View {
+        VStack(spacing: 0) {
+            if let sourceURL = appState.documentJob.sourceURL {
+                // Header strip for the active document
+                HStack(spacing: 12) {
+                    Image(nsImage: NSWorkspace.shared.icon(forFile: sourceURL.path))
+                        .resizable()
+                        .frame(width: 36, height: 36)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(sourceURL.lastPathComponent)
+                                .font(.system(size: 14, weight: .semibold))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Text(sourceURL.pathExtension.uppercased())
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(Color.accentColor)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.accentColor.opacity(0.12), in: Capsule())
+                        }
+                        Text(sourceURL.deletingLastPathComponent().path)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+
+                    Spacer()
+
+                    HStack(spacing: 6) {
+                        Text("Output:")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        Picker("Output Format", selection: $appState.documentOutputFormat) {
+                            ForEach(DocumentOutputFormat.allCases) { fmt in
+                                Text(fmt.rawValue).tag(fmt)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .disabled(appState.documentJob.isTranslating)
+                    }
+
+                    Button {
+                        appState.dismissDocumentMode()
+                    } label: {
+                        Label("Text Mode", systemImage: "text.alignleft")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.primary.opacity(0.06), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Return to text translation")
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 14)
+
+                Divider()
+
+                // Body based on DocumentJobState
+                switch appState.documentJob {
+                case .ready:
+                    VStack(spacing: 14) {
+                        Spacer()
+                        Text("Ready to translate and convert this document into \(appState.targetLanguage.rawValue).")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(.primary)
+                        Text("The translated file will be saved next to the original without overwriting it.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                        Button {
+                            appState.startDocumentTranslation()
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "sparkles")
+                                Text("Translate Document")
+                                    .font(.system(size: 13, weight: .semibold))
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 8)
+                            .background(Capsule(style: .continuous).fill(Self.accentGradient))
+                        }
+                        .buttonStyle(.plain)
+                        Spacer()
+                    }
+                    .padding(20)
+
+                case .translating(_, let progress):
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack {
+                            ProgressView().controlSize(.small)
+                            Text(progress.phase)
+                                .font(.system(size: 13, weight: .semibold))
+                            Spacer()
+                            Text("\(Int(progress.fraction * 100))%")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                            Button("Cancel") {
+                                appState.cancelDocumentTranslation()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                        ProgressView(value: progress.fraction)
+                            .progressViewStyle(.linear)
+
+                        if !progress.previewText.isEmpty {
+                            Text("LIVE PREVIEW")
+                                .font(.system(size: 10, weight: .bold))
+                                .tracking(0.8)
+                                .foregroundStyle(.tertiary)
+                                .padding(.top, 4)
+                            ScrollView {
+                                Text(progress.previewText)
+                                    .font(.system(size: 13.5))
+                                    .lineSpacing(4)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(12)
+                            }
+                            .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        } else {
+                            Spacer()
+                        }
+                    }
+                    .padding(18)
+
+                case .completed(_, let outputURLs, let previewText, let duration):
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack(spacing: 10) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 20))
+                                .foregroundStyle(.green)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Document Translated to \(appState.targetLanguage.rawValue)")
+                                    .font(.system(size: 14, weight: .semibold))
+                                Text(String(format: "Completed in %.1f seconds · Saved alongside the original file", duration))
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("Re-translate") {
+                                appState.startDocumentTranslation()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+
+                        VStack(spacing: 6) {
+                            ForEach(outputURLs, id: \.self) { outURL in
+                                HStack(spacing: 10) {
+                                    Image(nsImage: NSWorkspace.shared.icon(forFile: outURL.path))
+                                        .resizable()
+                                        .frame(width: 22, height: 22)
+                                    Text(outURL.lastPathComponent)
+                                        .font(.system(size: 12.5, weight: .medium))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Spacer()
+                                    Button("Reveal in Finder") {
+                                        NSWorkspace.shared.activateFileViewerSelecting([outURL])
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+
+                                    Button("Open") {
+                                        NSWorkspace.shared.open(outURL)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(Color.green.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(Color.green.opacity(0.22), lineWidth: 1)
+                                )
+                            }
+                        }
+
+                        if !previewText.isEmpty {
+                            Text("PREVIEW")
+                                .font(.system(size: 10, weight: .bold))
+                                .tracking(0.8)
+                                .foregroundStyle(.tertiary)
+                            ScrollView {
+                                Text(previewText)
+                                    .font(.system(size: 13.5))
+                                    .lineSpacing(4)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(12)
+                            }
+                            .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                    }
+                    .padding(18)
+
+                case .failed(_, let message):
+                    VStack(alignment: .leading, spacing: 12) {
+                        Label("Document Translation Failed", systemImage: "exclamationmark.triangle.fill")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.orange)
+                        Text(message)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                        HStack(spacing: 10) {
+                            Button("Retry") {
+                                appState.startDocumentTranslation()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            Button("Back to Text") {
+                                appState.dismissDocumentMode()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                        Spacer()
+                    }
+                    .padding(18)
+
+                case .idle:
+                    EmptyView()
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(Color(nsColor: .textBackgroundColor).opacity(0.84))
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.09), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.08), radius: 12, y: 4)
+    }
+
+    private func chooseDocumentToTranslate() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose a Word Document or PDF to Translate"
+        panel.allowedContentTypes = [
+            .pdf,
+            UTType(filenameExtension: "docx") ?? .data,
+            UTType(filenameExtension: "doc") ?? .data,
+            .rtf,
+            .plainText
+        ]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        if panel.runModal() == .OK, let url = panel.url {
+            appState.handleIncomingDocument(url: url, autoStart: true)
+        }
+    }
+
+    private func handleFileDrop(_ providers: [NSItemProvider]) -> Bool {
+        for provider in providers {
+            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                    var url: URL?
+                    if let data = item as? Data {
+                        url = URL(dataRepresentation: data, relativeTo: nil)
+                    } else if let direct = item as? URL {
+                        url = direct
+                    }
+                    if let url {
+                        Task { @MainActor in
+                            appState.handleIncomingDocument(url: url, autoStart: true)
+                        }
+                    }
+                }
+                return true
+            }
+        }
+        return false
     }
 
     // MARK: - Missing Model Setup / Downloader Card

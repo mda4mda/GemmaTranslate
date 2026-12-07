@@ -80,6 +80,12 @@ final class AppState: ObservableObject {
     @Published var launchAtLoginError: String?
     @Published var downloadState: ModelDownloadState = .idle
     @Published var selectedSetupModelID: String = DownloadableModel.catalog.first?.id ?? "gemma-4-e4b"
+    @Published var documentJob: DocumentJobState = .idle
+    @Published var documentOutputFormat: DocumentOutputFormat {
+        didSet { UserDefaults.standard.set(documentOutputFormat.rawValue, forKey: Keys.documentOutputFormat) }
+    }
+    @Published var quickActionInstalled: Bool = QuickActionInstaller.isInstalled
+    @Published var quickActionError: String?
 
     let serverManager = LlamaServerManager()
     let doubleCopyMonitor = DoubleCopyMonitor()
@@ -92,6 +98,7 @@ final class AppState: ObservableObject {
     var onDockIconPolicyChanged: ((Bool) -> Void)?
 
     private var activeTranslationTask: Task<Void, Never>?
+    private var activeDocumentTask: Task<Void, Never>?
     private var debounceTask: Task<Void, Never>?
     private var idleUnloadTimer: Timer?
     private var toastTask: Task<Void, Never>?
@@ -109,6 +116,8 @@ final class AppState: ObservableObject {
         static let history = "translationHistory"
         static let showMenuBarIcon = "showMenuBarIcon"
         static let showDockIconWhenOpen = "showDockIconWhenOpen"
+        static let documentOutputFormat = "documentOutputFormat"
+        static let quickActionSchemaVersion = "quickActionSchemaVersion"
     }
 
     init() {
@@ -155,7 +164,7 @@ final class AppState: ObservableObject {
         if defaults.object(forKey: Keys.isPinned) != nil {
             self.isPinned = defaults.bool(forKey: Keys.isPinned)
         } else {
-            self.isPinned = true
+            self.isPinned = false
         }
 
         let savedWin = defaults.double(forKey: Keys.doubleCopyWindowMs)
@@ -173,6 +182,13 @@ final class AppState: ObservableObject {
             self.showDockIconWhenOpen = false
         }
 
+        if let rawFmt = defaults.string(forKey: Keys.documentOutputFormat),
+           let parsedFmt = DocumentOutputFormat(rawValue: rawFmt) {
+            self.documentOutputFormat = parsedFmt
+        } else {
+            self.documentOutputFormat = .matchOriginal
+        }
+
         if let histData = defaults.data(forKey: Keys.history),
            let decoded = try? JSONDecoder().decode([TranslationHistoryItem].self, from: histData) {
             self.history = decoded
@@ -180,6 +196,14 @@ final class AppState: ObservableObject {
 
         setupMonitor()
         setupDownloader()
+
+        // Auto-install or repair the Finder Quick Action when schema version increases
+        let installedSchema = defaults.integer(forKey: Keys.quickActionSchemaVersion)
+        if installedSchema < QuickActionInstaller.currentSchemaVersion {
+            defaults.set(QuickActionInstaller.currentSchemaVersion, forKey: Keys.quickActionSchemaVersion)
+            _ = try? QuickActionInstaller.install()
+            self.quickActionInstalled = QuickActionInstaller.isInstalled
+        }
     }
 
     private func setupDownloader() {
@@ -270,6 +294,9 @@ final class AppState: ObservableObject {
     }
 
     func handleDoubleCopy(text: String) {
+        if !documentJob.isTranslating {
+            documentJob = .idle
+        }
         if quickTranslateToEnglish && targetLanguage != .english {
             suppressAutoTranslate = true
             targetLanguage = .english
@@ -279,6 +306,118 @@ final class AppState: ObservableObject {
         detectLanguage(for: text)
         onRequestShowWindow?()
         translateCurrentText()
+    }
+
+    // MARK: - Document Translation (Word / PDF)
+
+    func handleIncomingDocument(url: URL, autoStart: Bool = true) {
+        guard DocumentTranslator.isSupported(url: url) else {
+            documentJob = .failed(sourceURL: url, message: DocumentTranslatorError.unsupportedFormat(url.pathExtension).localizedDescription)
+            onRequestShowWindow?()
+            return
+        }
+
+        if quickTranslateToEnglish && targetLanguage != .english {
+            suppressAutoTranslate = true
+            targetLanguage = .english
+            suppressAutoTranslate = false
+        }
+
+        activeDocumentTask?.cancel()
+        documentJob = .ready(sourceURL: url)
+        onRequestShowWindow?()
+
+        if autoStart && modelExists {
+            startDocumentTranslation()
+        }
+    }
+
+    func startDocumentTranslation() {
+        guard let url = documentJob.sourceURL else { return }
+        if !modelExists, let found = ModelLocator.discoverAnyLocalGemmaModel() {
+            modelPath = found.path
+        }
+        guard modelExists else { return }
+
+        activeDocumentTask?.cancel()
+        idleUnloadTimer?.invalidate()
+
+        let chosenTarget = targetLanguage
+        let chosenTone = tone
+        let chosenFormat = documentOutputFormat
+        let currentModelPath = modelPath
+        let startTime = Date()
+
+        documentJob = .translating(
+            sourceURL: url,
+            progress: DocumentProgress(phase: "Preparing document…", completedUnits: 0, totalUnits: 1, previewText: "")
+        )
+
+        activeDocumentTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let result = try await DocumentTranslator.translateDocument(
+                    sourceURL: url,
+                    targetLanguage: chosenTarget,
+                    tone: chosenTone,
+                    outputFormat: chosenFormat,
+                    modelPath: currentModelPath,
+                    serverManager: self.serverManager,
+                    onServerStatus: { [weak self] status in
+                        Task { @MainActor [weak self] in
+                            self?.serverStatus = status
+                        }
+                    },
+                    onProgress: { [weak self] progress in
+                        Task { @MainActor [weak self] in
+                            self?.documentJob = .translating(sourceURL: url, progress: progress)
+                        }
+                    }
+                )
+                if Task.isCancelled { return }
+                let elapsed = Date().timeIntervalSince(startTime)
+                self.documentJob = .completed(
+                    sourceURL: url,
+                    outputURLs: result.outputURLs,
+                    previewText: result.preview,
+                    durationSeconds: elapsed
+                )
+                self.scheduleIdleUnloadIfNeeded()
+            } catch is CancellationError {
+                self.documentJob = .ready(sourceURL: url)
+            } catch {
+                self.documentJob = .failed(sourceURL: url, message: error.localizedDescription)
+            }
+        }
+    }
+
+    func cancelDocumentTranslation() {
+        activeDocumentTask?.cancel()
+        activeDocumentTask = nil
+        if let url = documentJob.sourceURL {
+            documentJob = .ready(sourceURL: url)
+        }
+    }
+
+    func dismissDocumentMode() {
+        activeDocumentTask?.cancel()
+        activeDocumentTask = nil
+        documentJob = .idle
+    }
+
+    func setQuickActionInstalled(_ enabled: Bool) {
+        quickActionError = nil
+        do {
+            if enabled {
+                try QuickActionInstaller.install()
+            } else {
+                try QuickActionInstaller.uninstall()
+            }
+            quickActionInstalled = QuickActionInstaller.isInstalled
+        } catch {
+            quickActionError = error.localizedDescription
+            quickActionInstalled = QuickActionInstaller.isInstalled
+        }
     }
 
     func translateClipboardNow() {
@@ -464,6 +603,7 @@ final class AppState: ObservableObject {
     }
 
     func shutdown() {
+        activeDocumentTask?.cancel()
         modelDownloader.cancel()
         doubleCopyMonitor.stop()
         idleUnloadTimer?.invalidate()

@@ -20,7 +20,7 @@ struct SettingsView: View {
                     HStack(spacing: 7) {
                         Text("GemmaTranslate")
                             .font(.system(size: 16, weight: .bold))
-                        Text("v1.3.2")
+                        Text("v1.5.2")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 7)
@@ -85,6 +85,46 @@ struct SettingsView: View {
                                 }
                                 .controlSize(.mini)
                             }
+                        }
+                    }
+                }
+
+                Section("Finder Right-Click Menu (Word & PDF)") {
+                    HStack {
+                        Toggle("Enable Finder Quick Action (“Translate Document to English”)", isOn: Binding(
+                            get: { appState.quickActionInstalled },
+                            set: { appState.setQuickActionInstalled($0) }
+                        ))
+                    }
+
+                    HStack(spacing: 8) {
+                        Label(
+                            appState.quickActionInstalled ? "Installed in ~/Library/Services" : "Not installed",
+                            systemImage: appState.quickActionInstalled ? "checkmark.circle.fill" : "minus.circle"
+                        )
+                        .font(.system(size: 11))
+                        .foregroundStyle(appState.quickActionInstalled ? .green : .secondary)
+
+                        Spacer()
+
+                        Button("Reinstall & Refresh") {
+                            appState.setQuickActionInstalled(true)
+                        }
+                        .controlSize(.small)
+                    }
+
+                    Text("Right-click any Word (.docx / .doc) or PDF file in Finder → Quick Actions → Translate Document to English (or Services / Open With).")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    if let err = appState.quickActionError {
+                        Text(err)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.red)
+                    }
+
+                    Picker("Default document output format", selection: $appState.documentOutputFormat) {
+                        ForEach(DocumentOutputFormat.allCases) { fmt in
+                            Text(fmt.rawValue).tag(fmt)
                         }
                     }
                 }
