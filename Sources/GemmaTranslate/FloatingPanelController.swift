@@ -12,11 +12,32 @@ final class KeyablePanel: NSPanel {
     }
 }
 
+/// Native macOS translucent frosted-glass backdrop for SwiftUI views.
+struct VisualEffectBackground: NSViewRepresentable {
+    var material: NSVisualEffectView.Material = .underWindowBackground
+    var blendingMode: NSVisualEffectView.BlendingMode = .behindWindow
+
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = material
+        view.blendingMode = blendingMode
+        view.state = .active
+        view.isEmphasized = true
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        nsView.material = material
+        nsView.blendingMode = blendingMode
+    }
+}
+
 @MainActor
 final class FloatingPanelController: NSObject, NSWindowDelegate {
     private var panel: KeyablePanel?
     private var settingsWindow: NSWindow?
     private let appState: AppState
+    private let uiHover = UIHoverModel()
 
     init(appState: AppState) {
         self.appState = appState
@@ -73,10 +94,11 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
         let hosting = NSHostingController(rootView: rootView)
         let win = NSWindow(contentViewController: hosting)
         win.title = "GemmaTranslate Settings"
-        win.styleMask = [.titled, .closable]
+        win.styleMask = [.titled, .closable, .fullSizeContentView]
+        win.titlebarAppearsTransparent = true
         win.isReleasedWhenClosed = false
         win.delegate = self
-        win.setContentSize(NSSize(width: 540, height: 520))
+        win.setContentSize(NSSize(width: 580, height: 660))
         win.center()
         self.settingsWindow = win
 
@@ -98,7 +120,6 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
     // MARK: - NSWindowDelegate
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        // Hide instead of terminating so GemmaTranslate stays running silently in the background
         sender.orderOut(nil)
         updateActivationPolicy()
         return false
@@ -109,13 +130,16 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
 
         let rootView = TranslatorView(
             appState: appState,
+            ui: uiHover,
             onOpenSettings: { [weak self] in self?.showSettingsWindow() },
             onClose: { [weak self] in self?.hideTranslatorWindow() }
         )
         let hosting = NSHostingController(rootView: rootView)
+        hosting.view.wantsLayer = true
+        hosting.view.layer?.backgroundColor = NSColor.clear.cgColor
 
         let p = KeyablePanel(
-            contentRect: NSRect(x: 0, y: 0, width: 820, height: 460),
+            contentRect: NSRect(x: 0, y: 0, width: 980, height: 540),
             styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -125,11 +149,13 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
         p.titleVisibility = .hidden
         p.titlebarAppearsTransparent = true
         p.isMovableByWindowBackground = true
-        p.minSize = NSSize(width: 620, height: 340)
+        p.minSize = NSSize(width: 800, height: 420)
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         p.isReleasedWhenClosed = false
         p.delegate = self
-        p.backgroundColor = NSColor.windowBackgroundColor
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = true
         p.level = appState.isPinned ? .floating : .normal
         p.onEscape = { [weak self] in
             self?.hideTranslatorWindow()

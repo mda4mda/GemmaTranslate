@@ -78,9 +78,12 @@ final class AppState: ObservableObject {
     @Published var history: [TranslationHistoryItem] = []
     @Published var launchAtLogin: Bool = (SMAppService.mainApp.status == .enabled)
     @Published var launchAtLoginError: String?
+    @Published var downloadState: ModelDownloadState = .idle
+    @Published var selectedSetupModelID: String = DownloadableModel.catalog.first?.id ?? "gemma-4-e4b"
 
     let serverManager = LlamaServerManager()
     let doubleCopyMonitor = DoubleCopyMonitor()
+    let modelDownloader = ModelDownloader()
 
     var onRequestShowWindow: (() -> Void)?
     var onRequestHideWindow: (() -> Void)?
@@ -132,12 +135,12 @@ final class AppState: ObservableObject {
         }
 
         if let savedModel = defaults.string(forKey: Keys.modelPath),
-           FileManager.default.fileExists(atPath: URL(fileURLWithPath: savedModel).resolvingSymlinksInPath().path) {
+           ModelLocator.isValidLocalModelFile(savedModel) {
             self.modelPath = savedModel
-        } else if let discovered = ModelLocator.discoverRefineGemmaModel() {
+        } else if let discovered = ModelLocator.discoverAnyLocalGemmaModel() {
             self.modelPath = discovered.path
         } else {
-            self.modelPath = ModelLocator.defaultRefineModelDir.path
+            self.modelPath = ""
         }
 
         if defaults.object(forKey: Keys.keepModelWarm) != nil {
@@ -176,6 +179,51 @@ final class AppState: ObservableObject {
         }
 
         setupMonitor()
+        setupDownloader()
+    }
+
+    private func setupDownloader() {
+        modelDownloader.onStateChange = { [weak self] newState in
+            Task { @MainActor [weak self] in
+                self?.downloadState = newState
+            }
+        }
+        modelDownloader.onCompleted = { [weak self] savedURL in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.selectModel(path: savedURL.path)
+                if !self.sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    self.translateCurrentText()
+                }
+            }
+        }
+    }
+
+    func downloadModel(_ model: DownloadableModel) {
+        modelDownloader.startDownload(model: model)
+    }
+
+    func cancelModelDownload() {
+        modelDownloader.cancel()
+    }
+
+    func selectModel(path: String) {
+        let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+        guard ModelLocator.isValidLocalModelFile(resolved) else { return }
+        if modelPath != resolved {
+            unloadModel()
+            modelPath = resolved
+        }
+        errorMessage = nil
+        warmUpModelIfAvailable()
+    }
+
+    func autoDetectLocalModel() -> Bool {
+        if let found = ModelLocator.discoverAnyLocalGemmaModel() {
+            selectModel(path: found.path)
+            return true
+        }
+        return false
     }
 
     private func setupMonitor() {
@@ -218,14 +266,7 @@ final class AppState: ObservableObject {
     }
 
     var modelExists: Bool {
-        let resolved = URL(fileURLWithPath: modelPath).resolvingSymlinksInPath().path
-        return FileManager.default.fileExists(atPath: resolved) && resolved.lowercased().hasSuffix(".gguf") ||
-               (FileManager.default.fileExists(atPath: resolved) && !isDirectory(resolved))
-    }
-
-    private func isDirectory(_ path: String) -> Bool {
-        var isDir: ObjCBool = false
-        return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
+        ModelLocator.isValidLocalModelFile(modelPath)
     }
 
     func handleDoubleCopy(text: String) {
@@ -294,9 +335,14 @@ final class AppState: ObservableObject {
             return
         }
 
-        // Re-discover Refine model automatically if current path is missing
-        if !modelExists, let found = ModelLocator.discoverRefineGemmaModel() {
+        // Re-discover local Gemma model automatically if current path is missing
+        if !modelExists, let found = ModelLocator.discoverAnyLocalGemmaModel() {
             modelPath = found.path
+        }
+
+        guard modelExists else {
+            isTranslating = false
+            return
         }
 
         detectLanguage(for: text)
@@ -418,6 +464,7 @@ final class AppState: ObservableObject {
     }
 
     func shutdown() {
+        modelDownloader.cancel()
         doubleCopyMonitor.stop()
         idleUnloadTimer?.invalidate()
         activeTranslationTask?.cancel()

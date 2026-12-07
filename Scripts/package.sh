@@ -58,9 +58,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.1.0</string>
+    <string>1.3.2</string>
     <key>CFBundleVersion</key>
-    <string>2</string>
+    <string>6</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>
@@ -171,13 +171,19 @@ if otool -L "$HELPERS_DIR/llama-server" "$HELPERS_DIR"/*.dylib "$HELPERS_DIR"/*.
 fi
 env -u DYLD_LIBRARY_PATH "$HELPERS_DIR/llama-server" --version
 
-echo "==> Creating DMG installer on Desktop: $DESKTOP_DMG..."
 DMG_STAGING="$BUILD_DIR/dmg-staging"
-rm -rf "$DMG_STAGING" "$DESKTOP_DMG"
+rm -rf "$DMG_STAGING"
 mkdir -p "$DMG_STAGING"
 cp -R "$APP_BUNDLE" "$DMG_STAGING/"
 ln -s /Applications "$DMG_STAGING/Applications"
 
+if [[ "${SKIP_DMG:-0}" == "1" ]]; then
+  echo "==> Skipping DMG creation (SKIP_DMG=1). Staging ready at: $DMG_STAGING"
+  exit 0
+fi
+
+echo "==> Creating DMG installer on Desktop: $DESKTOP_DMG..."
+rm -f "$DESKTOP_DMG"
 hdiutil create \
   -volname "$APP_NAME" \
   -srcfolder "$DMG_STAGING" \

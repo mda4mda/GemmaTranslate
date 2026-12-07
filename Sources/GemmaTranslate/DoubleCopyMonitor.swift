@@ -63,9 +63,40 @@ final class DoubleCopyMonitor {
     }
 
     static func requestAccessibilityPrompt() {
+        // 1. Call AXIsProcessTrustedWithOptions with prompt + perform a lightweight Accessibility API probe
+        //    so macOS TCC registers GemmaTranslate in the Privacy & Security -> Accessibility list.
         let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
         let options = [key: true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(options)
+
+        let systemWide = AXUIElementCreateSystemWide()
+        var focusedApp: CFTypeRef?
+        _ = AXUIElementCopyAttributeValue(systemWide, kAXFocusedApplicationAttribute as CFString, &focusedApp)
+
+        // Attempt a transient active CGEvent tap to ensure TCC registers our bundle under Accessibility
+        let mask = CGEventMask(1 << CGEventType.keyDown.rawValue)
+        if let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: { _, _, event, _ in Unmanaged.passUnretained(event) },
+            userInfo: nil
+        ) {
+            CFMachPortInvalidate(tap)
+        }
+
+        // 2. Open System Settings directly to Privacy & Security -> Accessibility
+        //    (Exact macOS System Settings SecurityPrivacyExtension anchor.)
+        if let url = URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility"),
+           NSWorkspace.shared.open(url) {
+            return
+        }
+        NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/System Settings.app"))
+    }
+
+    static func revealAppInFinder() {
+        NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
     }
 
     private var wasTrusted: Bool = false
